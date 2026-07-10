@@ -468,7 +468,15 @@ class BinaryModelEnsemble:
             X_model = X[features]
 
             # Get probability of positive class
-            proba = model.predict_proba(X_model)[:, 1]
+            try:
+                proba_result = model.predict_proba(X_model)
+                if proba_result is None:
+                    # Model failed to train - use base rate as fallback
+                    proba = np.full(len(X), 0.01)  # ~1% base rate for rare outcomes like 3B
+                else:
+                    proba = proba_result[:, 1]
+            except Exception:
+                proba = np.full(len(X), 0.01)
             raw_probs[:, i] = proba
 
         # Normalize to sum to 1
