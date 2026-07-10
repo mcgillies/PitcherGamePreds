@@ -44,15 +44,35 @@ from src.config import (
 cache.enable()
 
 
-def clear_mem():
+def clear_mem(aggressive: bool = False):
     """Run garbage collection and log memory."""
     gc.collect()
+    if aggressive:
+        # Force collection of all generations
+        gc.collect(0)
+        gc.collect(1)
+        gc.collect(2)
     try:
         import psutil
         mem_gb = psutil.Process().memory_info().rss / 1024**3
         log(f"  [Memory: {mem_gb:.2f} GB]")
     except ImportError:
         pass
+
+
+def optimize_df_memory(df: pd.DataFrame) -> pd.DataFrame:
+    """Aggressively reduce DataFrame memory usage in-place."""
+    for col in df.columns:
+        col_type = df[col].dtype
+        if col_type == 'int64':
+            df[col] = pd.to_numeric(df[col], downcast='integer')
+        elif col_type == 'float64':
+            df[col] = pd.to_numeric(df[col], downcast='float')
+        elif col_type == 'object':
+            num_unique = df[col].nunique()
+            if num_unique / len(df) < 0.5:  # Low cardinality
+                df[col] = df[col].astype('category')
+    return df
 
 
 def log(msg: str):
@@ -144,56 +164,102 @@ def update_statcast_profiles(end_date: str = None):
             log("  No data available")
             return None
     else:
-        # Fetch new data
-        log(f"  Fetching new Statcast data from {start_date} to {end_date}...")
-        try:
-            new_pitches = statcast(start_dt=start_date, end_dt=end_date)
-            log(f"  Retrieved {len(new_pitches):,} new pitches")
-        except Exception as e:
-            log(f"  Error fetching Statcast data: {e}")
-            if existing_pitches is not None:
-                data = existing_pitches
-            else:
-                return None
-        else:
-            # Combine existing and new data
-            if existing_pitches is not None and not new_pitches.empty:
-                log("  Appending new pitches to existing data...")
-                data = pd.concat([existing_pitches, new_pitches], ignore_index=True)
-                # Remove any duplicates (by game_pk + at_bat_number + pitch_number)
-                if all(col in data.columns for col in ['game_pk', 'at_bat_number', 'pitch_number']):
-                    before_dedup = len(data)
-                    data = data.drop_duplicates(subset=['game_pk', 'at_bat_number', 'pitch_number'], keep='last')
-                    if before_dedup != len(data):
-                        log(f"  Removed {before_dedup - len(data)} duplicate pitches")
-                log(f"  Combined dataset: {len(data):,} total pitches")
-            elif existing_pitches is not None:
-                data = existing_pitches
-            else:
-                data = new_pitches
+        # Fetch new data in chunks to reduce memory pressure
+        log(f"  Fetching new Statcast data from {start_date} to {end_date} (chunked)...")
 
-            # Save updated pitches atomically (write to temp, then rename)
-            log(f"  Saving updated pitches to {pitches_path}...")
-            temp_path = pitches_path.with_suffix('.parquet.tmp')
-            data.to_parquet(temp_path, index=False)
-            temp_path.rename(pitches_path)  # Atomic on POSIX
-            log(f"  Saved {len(data):,} pitches")
+        CHUNK_DAYS = 5  # Fetch 5 days at a time to limit memory
+        all_new_pitches = []
+
+        current_start = datetime.strptime(start_date, "%Y-%m-%d")
+        final_end = datetime.strptime(end_date, "%Y-%m-%d")
+
+        while current_start <= final_end:
+            chunk_end = min(current_start + timedelta(days=CHUNK_DAYS - 1), final_end)
+            chunk_start_str = current_start.strftime("%Y-%m-%d")
+            chunk_end_str = chunk_end.strftime("%Y-%m-%d")
+
+            try:
+                log(f"    Fetching {chunk_start_str} to {chunk_end_str}...")
+                chunk = statcast(start_dt=chunk_start_str, end_dt=chunk_end_str)
+                if not chunk.empty:
+                    chunk = optimize_df_memory(chunk)
+                    all_new_pitches.append(chunk)
+                    log(f"    Got {len(chunk):,} pitches")
+                del chunk
+                clear_mem()
+            except Exception as e:
+                log(f"    Error fetching chunk {chunk_start_str}-{chunk_end_str}: {e}")
+
+            current_start = chunk_end + timedelta(days=1)
+
+        if all_new_pitches:
+            new_pitches = pd.concat(all_new_pitches, ignore_index=True)
+            del all_new_pitches
+            clear_mem()
+            log(f"  Retrieved {len(new_pitches):,} total new pitches")
+        else:
+            new_pitches = pd.DataFrame()
+            log("  No new pitches retrieved")
+
+        # Combine existing and new data
+        if existing_pitches is not None and not new_pitches.empty:
+            log("  Appending new pitches to existing data...")
+            # Optimize existing before concat
+            existing_pitches = optimize_df_memory(existing_pitches)
+            data = pd.concat([existing_pitches, new_pitches], ignore_index=True)
+            del existing_pitches, new_pitches
+            clear_mem(aggressive=True)
+            # Remove any duplicates (by game_pk + at_bat_number + pitch_number)
+            if all(col in data.columns for col in ['game_pk', 'at_bat_number', 'pitch_number']):
+                before_dedup = len(data)
+                data = data.drop_duplicates(subset=['game_pk', 'at_bat_number', 'pitch_number'], keep='last')
+                if before_dedup != len(data):
+                    log(f"  Removed {before_dedup - len(data)} duplicate pitches")
+            log(f"  Combined dataset: {len(data):,} total pitches")
+        elif existing_pitches is not None:
+            data = existing_pitches
+            del existing_pitches
+        else:
+            data = new_pitches
+            del new_pitches
+
+        # Save updated pitches atomically (write to temp, then rename)
+        log(f"  Saving updated pitches to {pitches_path}...")
+        temp_path = pitches_path.with_suffix('.parquet.tmp')
+        data.to_parquet(temp_path, index=False)
+        temp_path.rename(pitches_path)  # Atomic on POSIX
+        log(f"  Saved {len(data):,} pitches")
+
+        # Free full data - we'll reload a subset for profiles
+        del data
+        clear_mem(aggressive=True)
+
+    # Reload data for profile generation - use only recent data to save memory
+    # With exponential decay, data older than ~3 half-lives contributes <12.5%
+    # Use last 150 days which covers ~3x the longest half-life
+    PROFILE_DAYS = 150
+    profile_start = (datetime.strptime(end_date, "%Y-%m-%d") - timedelta(days=PROFILE_DAYS)).strftime("%Y-%m-%d")
+    log(f"  Loading recent data ({PROFILE_DAYS} days) for profile generation...")
+
+    data = pd.read_parquet(pitches_path)
+    data['game_date'] = pd.to_datetime(data['game_date'])
+    # Filter to recent data only for memory efficiency
+    data = data[data['game_date'] >= profile_start].copy()
+    data['game_date'] = data['game_date'].dt.strftime('%Y-%m-%d')
+    data = optimize_df_memory(data)
+    log(f"  Loaded {len(data):,} recent pitches for profiles")
+    clear_mem()
 
     if data.empty:
         log("  No Statcast data available")
         return None
 
-    # Convert game_date to string once (in place, no copy)
-    log("  Preparing data for profile generation...")
-    data['game_date'] = pd.to_datetime(data['game_date']).dt.strftime('%Y-%m-%d')
-    clear_mem()
-
-    # Build pitcher profiles using mlb_data (rich features) from FULL dataset
+    # Build pitcher profiles using mlb_data (rich features)
     # Uses exponential decay weighting for recency bias (games-based, not calendar-based)
     log("  Building pitcher profiles (with exponential decay weighting)...")
     try:
         pitcher_profiles = get_pitcher_arsenal(
-            DATA_START, end_date,
+            profile_start, end_date,
             min_pitches=100,
             pitches_df=data,
             use_decay=True,
@@ -204,18 +270,18 @@ def update_statcast_profiles(end_date: str = None):
         pitcher_profiles.to_csv(output_dir / "pitcher_arsenal.csv", index=False)
         log(f"  Saved {len(pitcher_profiles)} pitcher profiles with {len(pitcher_profiles.columns)} columns")
         del pitcher_profiles
-        clear_mem()
+        clear_mem(aggressive=True)
     except Exception as e:
         log(f"  Error building pitcher profiles: {e}")
         import traceback
         traceback.print_exc()
 
-    # Build batter profiles using mlb_data (rich features) from FULL dataset
+    # Build batter profiles using mlb_data (rich features)
     # Uses exponential decay weighting for recency bias (games-based, not calendar-based)
     log("  Building batter profiles (with exponential decay weighting)...")
     try:
         batter_profiles = get_batter_pitch_stats(
-            DATA_START, end_date,
+            profile_start, end_date,
             min_pitches=100,
             pitches_df=data,
             use_decay=True,
@@ -225,7 +291,7 @@ def update_statcast_profiles(end_date: str = None):
         batter_profiles.to_csv(output_dir / "batter_profiles.csv", index=False)
         log(f"  Saved {len(batter_profiles)} batter profiles with {len(batter_profiles.columns)} columns")
         del batter_profiles
-        clear_mem()
+        clear_mem(aggressive=True)
     except Exception as e:
         log(f"  Error building batter profiles: {e}")
         import traceback
@@ -236,8 +302,8 @@ def update_statcast_profiles(end_date: str = None):
     pa_mask = data['events'].notna()
     data[pa_mask].to_parquet(output_dir / "plate_appearances.parquet", index=False)
     log(f"  Saved {pa_mask.sum():,} plate appearances")
-    del pa_mask
-    clear_mem()
+    del pa_mask, data
+    clear_mem(aggressive=True)
 
     # Don't return full data - let caller reload if needed
     # This allows memory to be freed
@@ -423,18 +489,34 @@ def update_rolling_stats(pitches_df: pd.DataFrame = None):
     profiles_dir = PROJECT_ROOT / "data" / "profiles"
     raw_dir = PROJECT_ROOT / "data" / "raw"
 
-    # Load from pitches.parquet (all pitches) for accurate pitch-level stats
-    # like whiff%, chase%, zone_swing%. PA-level stats (K%, BB%) still work
-    # correctly since we aggregate by game first.
     pitches_path = raw_dir / "pitches.parquet"
     if not pitches_path.exists():
         log("  No pitches data found, skipping rolling stats")
         return
 
-    pitches_df = pd.read_parquet(pitches_path)
+    # Only load last 90 days - more than enough for rolling windows (max 100 games)
+    ROLLING_DAYS = 90
+    end_date = datetime.now()
+    start_date = (end_date - timedelta(days=ROLLING_DAYS)).strftime("%Y-%m-%d")
+
+    # Only load columns needed for rolling stats
+    rolling_cols = [
+        'pitcher', 'batter', 'game_date', 'game_type',
+        'release_speed', 'launch_speed', 'launch_angle',
+        'description', 'events', 'zone', 'estimated_woba_using_speedangle'
+    ]
+
+    log(f"  Loading last {ROLLING_DAYS} days for rolling stats...")
+    pitches_df = pd.read_parquet(pitches_path, columns=rolling_cols)
+    pitches_df['game_date'] = pd.to_datetime(pitches_df['game_date'])
+    pitches_df = pitches_df[pitches_df['game_date'] >= start_date]
+
     # Filter out spring training
     if 'game_type' in pitches_df.columns:
         pitches_df = pitches_df[pitches_df['game_type'] != 'S']
+        pitches_df = pitches_df.drop(columns=['game_type'])
+
+    pitches_df = optimize_df_memory(pitches_df)
     log(f"  Loaded {len(pitches_df):,} pitches")
     clear_mem()
 
@@ -478,7 +560,6 @@ def retrain_models():
     from src.model.train_binary_models import BinaryModelEnsemble, prepare_features
     from src.data.preprocess import MatchupPreprocessor
 
-    # Load raw pitches - only columns needed for matchup building
     pitches_path = PROJECT_ROOT / "data" / "raw" / "pitches.parquet"
     if not pitches_path.exists():
         log("  No pitches data found, skipping model training")
@@ -492,8 +573,15 @@ def retrain_models():
         'estimated_woba_using_speedangle',
     ]
 
-    log("  Loading raw pitches (selected columns only)...")
+    # Load last 12 months of data for training (memory efficient, still plenty of data)
+    TRAIN_DAYS = 365
+    end_date = datetime.now()
+    train_start = (end_date - timedelta(days=TRAIN_DAYS)).strftime("%Y-%m-%d")
+
+    log(f"  Loading pitches (last {TRAIN_DAYS} days, selected columns)...")
     pitches = pd.read_parquet(pitches_path, columns=needed_columns)
+    pitches['game_date'] = pd.to_datetime(pitches['game_date'])
+    pitches = pitches[pitches['game_date'] >= train_start]
     log(f"  Loaded {len(pitches):,} pitches")
 
     # Convert to memory-efficient dtypes
@@ -503,8 +591,9 @@ def retrain_models():
     pitches['batter'] = pitches['batter'].astype('int32')
     for col in ['release_speed', 'launch_speed', 'launch_angle', 'estimated_woba_using_speedangle']:
         if col in pitches.columns:
-            pitches[col] = pitches[col].astype('float32')
-    clear_mem()
+            pitches[col] = pd.to_numeric(pitches[col], downcast='float')
+    pitches = optimize_df_memory(pitches)
+    clear_mem(aggressive=True)
 
     # Load profiles
     profiles_dir = PROJECT_ROOT / "data" / "profiles"

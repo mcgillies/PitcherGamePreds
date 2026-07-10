@@ -14,6 +14,12 @@ SCRIPT="/Users/matthewgillies/PitcherGamePreds/scripts/daily_pipeline.py"
 
 cd /Users/matthewgillies/PitcherGamePreds
 
+# Limit memory per process to 6GB (leave 2GB for system)
+ulimit -v 6291456 2>/dev/null || true
+
+# Clear disk cache before starting (helps with memory pressure)
+sync
+
 echo "============================================================" >> "$LOG_FILE"
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting daily pipeline (subprocess mode)" >> "$LOG_FILE"
 echo "============================================================" >> "$LOG_FILE"
@@ -21,14 +27,17 @@ echo "============================================================" >> "$LOG_FIL
 # Step 1: Update Statcast profiles
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 1/5: Updating Statcast profiles..." >> "$LOG_FILE"
 $PYTHON "$SCRIPT" --step profiles >> "$LOG_FILE" 2>&1
+sleep 2  # Allow memory to be reclaimed
 
 # Step 2: Update rolling stats
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 2/5: Updating rolling stats..." >> "$LOG_FILE"
 $PYTHON "$SCRIPT" --step rolling >> "$LOG_FILE" 2>&1
+sleep 2
 
 # Step 3: Retrain models
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 3/5: Retraining models..." >> "$LOG_FILE"
 $PYTHON "$SCRIPT" --step retrain >> "$LOG_FILE" 2>&1
+sleep 2
 
 # Step 4: Settle auto bets
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 4/5: Settling auto bets..." >> "$LOG_FILE"
