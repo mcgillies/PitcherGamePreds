@@ -11,6 +11,7 @@ from typing import Any
 
 BASE_URL = "https://sports.core.api.espn.com/v2/sports/baseball/leagues/mlb"
 SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/scoreboard"
+REQUEST_TIMEOUT = 30  # seconds
 
 # ESPN prop type IDs
 PROP_TYPES = {
@@ -36,7 +37,7 @@ def get_todays_events() -> list[dict]:
     Returns:
         List of event dicts with id, home_team, away_team, status
     """
-    resp = requests.get(SCOREBOARD_URL)
+    resp = requests.get(SCOREBOARD_URL, timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
     data = resp.json()
 
@@ -71,7 +72,7 @@ def get_event_odds(event_id: str) -> dict:
         Dict with moneyline, spread, over/under
     """
     url = f"{BASE_URL}/events/{event_id}/competitions/{event_id}/odds"
-    resp = requests.get(url, params={"lang": "en", "region": "us"})
+    resp = requests.get(url, params={"lang": "en", "region": "us"}, timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
     return resp.json()
 
@@ -90,7 +91,7 @@ def get_prop_bets(event_id: str, provider_id: str = "100") -> list[dict]:
     url = f"{BASE_URL}/events/{event_id}/competitions/{event_id}/odds/{provider_id}/propBets"
     params = {"lang": "en", "region": "us", "limit": 200}
 
-    resp = requests.get(url, params=params)
+    resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
     if resp.status_code == 404:
         return []  # No props available for this game
     resp.raise_for_status()
@@ -102,7 +103,7 @@ def get_prop_bets(event_id: str, provider_id: str = "100") -> list[dict]:
 def get_athlete_name(athlete_ref: str) -> str:
     """Fetch athlete name from ESPN API reference."""
     try:
-        resp = requests.get(athlete_ref)
+        resp = requests.get(athlete_ref, timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
         return resp.json().get("displayName", "Unknown")
     except:
@@ -113,13 +114,13 @@ def parse_prop_bets(prop_bets: list[dict], event_info: dict) -> list[dict]:
     """
     Parse raw ESPN prop bets into clean format.
 
-    ESPN returns two entries per prop line - one for over, one for under.
-    We group them by athlete/prop_type/line.
+    ESPN returns two entries per prop line - first is OVER, second is UNDER.
+    We group them by athlete/prop_type/line and preserve the order.
 
     Returns:
         List of prop dicts with pitcher_name, prop_type, line, odds
     """
-    # Group props by athlete/type/line
+    # Group props by athlete/type/line, preserving order
     grouped = {}
     athlete_cache = {}
 
@@ -155,7 +156,7 @@ def parse_prop_bets(prop_bets: list[dict], event_info: dict) -> list[dict]:
                 "pitcher_name": athlete_name,
                 "prop_type": prop_type_name,
                 "line": line,
-                "odds_list": [],
+                "odds_list": [],  # Will contain [over_odds, under_odds] in order
                 "bookmaker": "draftkings",
                 "home_team": event_info.get("home_team"),
                 "away_team": event_info.get("away_team"),
@@ -165,14 +166,12 @@ def parse_prop_bets(prop_bets: list[dict], event_info: dict) -> list[dict]:
     # Convert grouped data to final format
     props = []
     for key, data in grouped.items():
-        odds_list = sorted(data["odds_list"])
+        odds_list = data["odds_list"]
 
-        # Usually: negative odds = favored side, positive = underdog
-        # For strikeouts, if over is favored it means high K expectation
+        # ESPN returns props in order: first is OVER, second is UNDER
         if len(odds_list) >= 2:
-            # Lower odds (more negative) is the favored side
-            under_odds = odds_list[0]  # More negative = under favored
-            over_odds = odds_list[-1]  # Less negative/positive = over
+            over_odds = odds_list[0]   # First entry is OVER
+            under_odds = odds_list[1]  # Second entry is UNDER
         elif len(odds_list) == 1:
             over_odds = odds_list[0]
             under_odds = None
