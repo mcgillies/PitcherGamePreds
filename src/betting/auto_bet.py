@@ -187,6 +187,8 @@ def place_auto_bets(game_date: str | None = None, dry_run: bool = False) -> list
 
             if not dry_run:
                 bet_id = database.add_bet(bet, track_bankroll=False)
+                if bet_id is None:
+                    continue  # Duplicate bet, skip
                 bet_info["bet_id"] = bet_id
 
             bets_placed.append(bet_info)

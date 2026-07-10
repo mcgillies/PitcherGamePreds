@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 """
-Auto-bet daemon - runs in background, places bets automatically.
+Auto-bet script - runs via launchd on a schedule.
 
-Start with: python src/betting/auto_bet_daemon.py &
-Or: nohup python src/betting/auto_bet_daemon.py > logs/auto_bet_daemon.log 2>&1 &
+Launchd calls this every 30 minutes. Script checks if it's betting hours,
+settles previous bets, places new bets, then exits.
 
-Checks every 30 minutes during betting hours (10am-6pm Mountain Time).
-Sleeps overnight, resumes in the morning.
+Betting hours: 10am-6pm Mountain Time.
 """
 
 import sys
-import time
-import gc
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -23,29 +20,16 @@ from src.betting.auto_bet import place_auto_bets, get_auto_bet_summary
 from src.betting.settle_bets import settle_all_pending
 
 
-def clear_memory():
-    """Force garbage collection to free memory."""
-    gc.collect()
-
-
 MOUNTAIN = pytz.timezone('America/Denver')
-CHECK_INTERVAL_MINUTES = 30
 BETTING_START_HOUR = 10  # 10am MT
 BETTING_END_HOUR = 18    # 6pm MT
+STATE_FILE = Path(__file__).parent.parent.parent / "logs" / "autobet_last_settle.txt"
 
 
 def log(msg: str):
     """Print timestamped log message."""
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     print(f"[{timestamp}] {msg}", flush=True)
-    # Also write to a dedicated log file for reliability
-    try:
-        log_path = Path(__file__).parent.parent.parent / "logs" / "auto_bet_daemon.log"
-        with open(log_path, "a") as f:
-            f.write(f"[{timestamp}] {msg}\n")
-            f.flush()
-    except:
-        pass
 
 
 def is_betting_hours() -> bool:
@@ -54,29 +38,28 @@ def is_betting_hours() -> bool:
     return BETTING_START_HOUR <= now.hour < BETTING_END_HOUR
 
 
-def minutes_until_betting_hours() -> int:
-    """Calculate minutes until betting hours start."""
-    now = datetime.now(MOUNTAIN)
+def get_last_settle_date() -> str | None:
+    """Get the last date we settled bets."""
+    try:
+        if STATE_FILE.exists():
+            return STATE_FILE.read_text().strip()
+    except:
+        pass
+    return None
 
-    if now.hour >= BETTING_END_HOUR:
-        # After 6pm - wait until 10am tomorrow
-        tomorrow_10am = now.replace(hour=BETTING_START_HOUR, minute=0, second=0, microsecond=0)
-        tomorrow_10am = tomorrow_10am + timedelta(days=1)
-        delta = tomorrow_10am - now
-    elif now.hour < BETTING_START_HOUR:
-        # Before 10am - wait until 10am today
-        today_10am = now.replace(hour=BETTING_START_HOUR, minute=0, second=0, microsecond=0)
-        delta = today_10am - now
-    else:
-        # During betting hours
-        return 0
 
-    return int(delta.total_seconds() / 60)
+def set_last_settle_date(date_str: str):
+    """Record that we settled bets for this date."""
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(date_str)
+    except:
+        pass
 
 
 def settle_previous_bets():
     """Settle any pending bets from previous days."""
-    log("Settling pending bets from previous days...")
+    log("Settling pending bets...")
 
     try:
         results = settle_all_pending()
@@ -92,8 +75,6 @@ def settle_previous_bets():
 
     except Exception as e:
         log(f"Error settling bets: {e}")
-    finally:
-        clear_memory()
 
 
 def check_and_place_bets():
@@ -115,49 +96,33 @@ def check_and_place_bets():
         log(f"Record: {summary['wins']}W-{summary['losses']}L-{summary['pushes']}P | P&L: ${summary['total_pnl']:+.2f} ({summary['roi']:.1f}% ROI)")
 
     except Exception as e:
-        log(f"Error: {e}")
+        log(f"Error placing bets: {e}")
         import traceback
         traceback.print_exc()
-    finally:
-        clear_memory()
 
 
-def run_daemon():
-    """Main daemon loop."""
-    log("=" * 50)
-    log("Auto-bet daemon starting")
-    log(f"Betting hours: {BETTING_START_HOUR}:00 - {BETTING_END_HOUR}:00 Mountain Time")
-    log(f"Check interval: {CHECK_INTERVAL_MINUTES} minutes")
-    log("Auto-settles previous day's bets at first check each day")
-    log("=" * 50)
+def run_once():
+    """Run a single check cycle. Called by launchd every 30 minutes."""
+    now = datetime.now(MOUNTAIN)
+    today = now.strftime('%Y-%m-%d')
 
-    last_settle_date = None  # Track when we last settled
+    if not is_betting_hours():
+        log(f"Outside betting hours ({now.strftime('%H:%M')} MT). Skipping.")
+        return
 
-    while True:
-        try:
-            if is_betting_hours():
-                # Check if we need to settle (first check of the day)
-                today = datetime.now(MOUNTAIN).strftime('%Y-%m-%d')
-                if last_settle_date != today:
-                    settle_previous_bets()
-                    last_settle_date = today
+    log(f"=== Auto-bet check ({now.strftime('%H:%M')} MT) ===")
 
-                check_and_place_bets()
-                log(f"Sleeping {CHECK_INTERVAL_MINUTES} minutes...")
-                time.sleep(CHECK_INTERVAL_MINUTES * 60)
-            else:
-                wait_minutes = minutes_until_betting_hours()
-                log(f"Outside betting hours. Sleeping {wait_minutes} minutes until {BETTING_START_HOUR}:00 MT...")
-                time.sleep(wait_minutes * 60)
+    # Settle previous days' bets (once per day)
+    last_settle = get_last_settle_date()
+    if last_settle != today:
+        settle_previous_bets()
+        set_last_settle_date(today)
 
-        except KeyboardInterrupt:
-            log("Daemon stopped by user")
-            break
-        except Exception as e:
-            log(f"Daemon error: {e}")
-            log("Retrying in 5 minutes...")
-            time.sleep(300)
+    # Check for and place bets
+    check_and_place_bets()
+
+    log("Done.")
 
 
 if __name__ == "__main__":
-    run_daemon()
+    run_once()
