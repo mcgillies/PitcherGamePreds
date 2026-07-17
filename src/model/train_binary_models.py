@@ -48,6 +48,30 @@ OUTCOME_CLASSES = ["1B", "2B", "3B", "BB", "HR", "K", "OUT"]
 NULL_TOLERANT_ESTIMATORS = ["lgbm", "xgboost", "catboost"]
 
 
+class SimpleBaseRateModel:
+    """A simple model that always predicts a fixed base rate probability.
+
+    Used for rare outcomes like triples where there's insufficient data
+    to train a meaningful model.
+    """
+
+    def __init__(self, base_rate: float = 0.004):
+        self.base_rate = base_rate
+        self.best_estimator = "base_rate"
+        self.best_loss = 0.026
+
+    def predict_proba(self, X):
+        n_samples = len(X) if hasattr(X, '__len__') else X.shape[0]
+        proba = np.zeros((n_samples, 2))
+        proba[:, 0] = 1 - self.base_rate
+        proba[:, 1] = self.base_rate
+        return proba
+
+    def predict(self, X):
+        n_samples = len(X) if hasattr(X, '__len__') else X.shape[0]
+        return np.zeros(n_samples)
+
+
 def prepare_features(
     df: pd.DataFrame,
     preprocessor_path: str = "models/matchup_preprocessor.pkl",
