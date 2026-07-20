@@ -52,7 +52,11 @@ def check_last_success() -> tuple[bool, str]:
 
     try:
         last_success = datetime.fromisoformat(success_file.read_text().strip())
-        age = datetime.now() - last_success
+        # The success file is written with `date -Iseconds`, which includes a
+        # timezone offset. Match its awareness so the subtraction never mixes
+        # offset-aware and offset-naive datetimes.
+        now = datetime.now(last_success.tzinfo)
+        age = now - last_success
 
         if age > timedelta(hours=STALE_HOURS):
             hours_ago = age.total_seconds() / 3600
