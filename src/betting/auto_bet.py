@@ -5,6 +5,7 @@ Places simulated $1 bets on all matching props every day.
 """
 
 import sys
+import unicodedata
 from pathlib import Path
 from datetime import date
 
@@ -15,6 +16,39 @@ import gc
 from src.betting import espn_odds, database
 from src.betting.database import Bet, BetStatus, BetSide
 from src.game_predictor_binary import GamePredictorBinary
+from src.data.mlb_api import get_pitcher_game_logs
+
+# Minimum MLB starts/appearances a pitcher must have on record before we'll
+# auto-bet on them. Without this, a debut pitcher has no game logs, the model
+# falls back to league-average defaults, and the low rookie line produces a
+# huge phantom edge (e.g. Kohl Drake over 3.5 K). Gate those out.
+MIN_CAREER_STARTS = 5
+
+# Cache eligibility within a run so we hit the API once per pitcher.
+_starts_cache: dict[int, int] = {}
+
+
+def count_recent_starts(pitcher_id: int, season: int | None = None) -> int:
+    """Count a pitcher's appearances with batters faced over the current and
+    previous season (a proxy for career experience, consistent with how the
+    predictor sources its rolling sample). Returns 0 for true debuts."""
+    if pitcher_id in _starts_cache:
+        return _starts_cache[pitcher_id]
+
+    from datetime import datetime
+    if season is None:
+        season = datetime.now().year
+
+    total = 0
+    for yr in (season, season - 1):
+        try:
+            logs = get_pitcher_game_logs(pitcher_id, season=yr, limit=200)
+            total += sum(1 for g in logs if g.get("batters_faced"))
+        except Exception as e:
+            print(f"  [warn] could not fetch game logs for {pitcher_id} ({yr}): {e}")
+
+    _starts_cache[pitcher_id] = total
+    return total
 
 
 def get_predictor():
@@ -30,10 +64,19 @@ def get_predictor():
     )
 
 
+def _normalize_name(name: str) -> str:
+    """Lowercase and strip diacritics so accented names from the model slate
+    (e.g. "Eury Pérez") match the ESPN props feed's stripped spelling
+    ("Eury Perez"). Without this, the accented surname token fails to overlap
+    and the pitcher is silently skipped."""
+    decomposed = unicodedata.normalize("NFKD", name)
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
+
+
 def match_prediction_to_prop(prediction: dict, prop: dict) -> bool:
     """Check if a prediction matches a prop (same pitcher)."""
-    pred_name = prediction.get("pitcher_name", "").lower()
-    prop_name = prop.get("pitcher_name", "").lower()
+    pred_name = _normalize_name(prediction.get("pitcher_name", ""))
+    prop_name = _normalize_name(prop.get("pitcher_name", ""))
 
     # Handle name variations (e.g., "Jacob deGrom" vs "Jacob DeGrom")
     pred_parts = set(pred_name.split())
@@ -128,6 +171,17 @@ def place_auto_bets(game_date: str | None = None, dry_run: bool = False) -> list
             bet_key = (pitcher_name.lower(), prop_type)
             if bet_key in already_bet:
                 continue
+
+            # Eligibility gate: require enough MLB history. Debut/thin-sample
+            # pitchers get a league-average fallback projection that produces
+            # phantom edges, so skip anyone below the minimum.
+            pitcher_id = pred.get("pitcher_id")
+            if pitcher_id is not None:
+                starts = count_recent_starts(pitcher_id)
+                if starts < MIN_CAREER_STARTS:
+                    print(f"  [skip] {pitcher_name}: only {starts} recent MLB "
+                          f"appearances (< {MIN_CAREER_STARTS}), not eligible")
+                    continue
 
             # Get model's prediction for this prop type
             stats = pred.get("expected_stats", {})
