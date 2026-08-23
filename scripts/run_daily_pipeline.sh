@@ -7,12 +7,23 @@
 set -e  # Exit on first error
 
 LOG_FILE="/Users/matthewgillies/PitcherGamePreds/logs/daily_pipeline_$(date +%Y%m%d).log"
+SUCCESS_MARKER="/Users/matthewgillies/PitcherGamePreds/logs/pipeline_last_success.txt"
 mkdir -p /Users/matthewgillies/PitcherGamePreds/logs
 
 PYTHON="/Applications/miniconda3/envs/mlbenv/bin/python"
 SCRIPT="/Users/matthewgillies/PitcherGamePreds/scripts/daily_pipeline.py"
 
 cd /Users/matthewgillies/PitcherGamePreds
+
+# Check if pipeline already ran successfully today (for backup schedule)
+if [ -f "$SUCCESS_MARKER" ]; then
+    LAST_SUCCESS=$(cat "$SUCCESS_MARKER" | cut -d'T' -f1)
+    TODAY=$(date +%Y-%m-%d)
+    if [ "$LAST_SUCCESS" = "$TODAY" ]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] Pipeline already ran successfully today, skipping" >> "$LOG_FILE"
+        exit 0
+    fi
+fi
 
 # Limit memory per process to 6GB (leave 2GB for system)
 ulimit -v 6291456 2>/dev/null || true
@@ -52,6 +63,14 @@ echo "$(date -Iseconds)" > /Users/matthewgillies/PitcherGamePreds/logs/pipeline_
 
 # Clear failure marker if exists
 rm -f /Users/matthewgillies/PitcherGamePreds/logs/pipeline_failure.txt
+
+# Re-arm a one-off wake for the start of betting hours (10am MT window) so the
+# auto-bet daemon actually runs during the day. pmset repeat only allows one
+# recurring wake (used for the 2am pipeline), so we schedule the betting wake
+# here each morning. Requires passwordless sudo for pmset (see sudoers.d).
+# Non-fatal: never let a wake-scheduling failure abort the pipeline.
+sudo /usr/bin/pmset schedule wake "$(date '+%m/%d/%Y') 09:55:00" >> "$LOG_FILE" 2>&1 || \
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARN: could not schedule betting wake (pmset sudo?)" >> "$LOG_FILE"
 
 echo "============================================================" >> "$LOG_FILE"
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Pipeline complete!" >> "$LOG_FILE"

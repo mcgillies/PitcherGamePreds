@@ -35,7 +35,7 @@ class GamePredictorBinary:
     # A *light* stretch (1.15) was the sweet spot in backtesting the 969 settled
     # bets (test ROI ~1.7% -> ~3.7%); larger values de-shrink too far and hurt.
     # Set K_DISPERSION_STRETCH = 1.0 to disable.
-    K_DISPERSION_STRETCH = 1.15
+    K_DISPERSION_STRETCH = 1.0
     K_STRETCH_CENTER = 5.35
 
     def __init__(
